@@ -1,0 +1,193 @@
+name: 'Terraform Infrastructure'
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/*'
+      - 'hotfix/*'
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
+  
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform.yml'
+
+  workflow_dispatch: # Allow manual trigger
+
+env:
+  TF_VERSION: '1.5.7'
+  TF_WORKING_DIR: './terraform'
+  AWS_REGION: 'us-east-1'
+
+jobs:
+  terraform-plan:
+    name: 'Terraform Plan'
+    runs-on: ubuntu-latest
+    if: github.ref != 'refs/heads/main'
+    
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+    
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+    
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+        terraform_wrapper: false
+    
+    - name: Terraform Format Check
+      run: terraform fmt -check -recursive
+      continue-on-error: true
+    
+    - name: Terraform Init
+      run: terraform init
+    
+    - name: Terraform Validate
+      run: terraform validate
+    
+    - name: Terraform Plan
+      run: |
+        terraform plan -detailed-exitcode -out=tfplan
+        echo "TERRAFORM_PLAN_EXITCODE=$?" >> $GITHUB_ENV
+      continue-on-error: true
+    
+    - name: Comment Plan on PR
+      uses: actions/github-script@v7
+      if: github.event_name == 'pull_request'
+      with:
+        script: |
+          const fs = require('fs');
+          const { execSync } = require('child_process');
+          
+          try {
+            const planOutput = execSync('terraform show -no-color tfplan', { 
+              cwd: process.env.TF_WORKING_DIR,
+              encoding: 'utf8',
+              maxBuffer: 1024 * 1024 * 10 // 10MB buffer
+            });
+            
+            const truncatedOutput = planOutput.length > 65000 
+              ? planOutput.substring(0, 65000) + '\n... (output truncated)'
+              : planOutput;
+            
+            const body = `## 📋 Terraform Plan Results
+            
+            **Branch:** \`${context.ref}\`
+            **Commit:** ${context.sha.substring(0, 8)}
+            
+            <details><summary>🔍 View Terraform Plan</summary>
+            
+            \`\`\`hcl
+            ${truncatedOutput}
+            \`\`\`
+            
+            </details>
+            
+            ${process.env.TERRAFORM_PLAN_EXITCODE === '2' ? '✅ **Changes detected** - Plan completed successfully!' : ''}
+            ${process.env.TERRAFORM_PLAN_EXITCODE === '0' ? 'ℹ️ **No changes** - Infrastructure is up to date!' : ''}
+            ${process.env.TERRAFORM_PLAN_EXITCODE === '1' ? '❌ **Plan failed** - Please check the logs!' : ''}
+            `;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+          } catch (error) {
+            console.log('Error generating plan comment:', error);
+          }
+
+  terraform-apply:
+    name: 'Terraform Apply'
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+    
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+    
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_VERSION }}
+        terraform_wrapper: false
+    
+    - name: Terraform Init
+      run: terraform init
+    
+    - name: Terraform Plan
+      run: terraform plan -out=tfplan
+    
+    - name: Terraform Apply
+      run: terraform apply -auto-approve tfplan
+    
+    - name: Save Terraform Outputs
+      run: |
+        terraform output -json > terraform-outputs.json
+        echo "Terraform outputs saved to terraform-outputs.json"
+    
+    - name: Upload Terraform Outputs
+      uses: actions/upload-artifact@v4
+      with:
+        name: terraform-outputs
+        path: ${{ env.TF_WORKING_DIR }}/terraform-outputs.json
+        retention-days: 30
+
+  terraform-destroy:
+    name: 'Terraform Destroy (Manual Only)'
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.destroy == 'true'
+    
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+    
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+    
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: ${{ env.TF_WORKING_DIR }}
+    
+    - name: Terraform Init
+      run: terraform init
+    
+    - name: Terraform Destroy
+      run: terraform destroy -auto-approve
